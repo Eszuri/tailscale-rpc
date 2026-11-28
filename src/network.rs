@@ -1,17 +1,27 @@
+//! Network interface discovery, Tailnet peer enumeration, and IP range guards.
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::process::Command;
 
 use crate::wire::Error;
 
+/// Controls which local interface [`crate::Server::bind`] listens on and which remote
+/// peer IP ranges are permitted to connect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NetworkMode {
+    /// Binds to the local Tailscale IPv4 (`100.64.0.0/10`) and only accepts peers
+    /// from Tailscale IPv4 (`100.64.0.0/10`) or Tailscale IPv6 (`fd7a:115c:a1e0::/48`).
     #[default]
     Tailscale,
+    /// Binds to the local private LAN/Wi-Fi IPv4 and only accepts private LAN,
+    /// link-local, or loopback peers.
     Lan,
+    /// Binds to `0.0.0.0` and accepts peers from Tailscale, private LAN/Wi-Fi, or loopback.
     Any,
 }
 
 impl NetworkMode {
+    /// Returns `true` if `ip` is permitted to connect under this [`NetworkMode`].
     pub fn allows_peer(self, ip: IpAddr) -> bool {
         match self {
             Self::Tailscale => is_tailscale_ip(ip),
@@ -20,6 +30,7 @@ impl NetworkMode {
         }
     }
 
+    /// Resolves the local bind [`IpAddr`] corresponding to this [`NetworkMode`].
     pub fn resolve_bind_ip(self) -> Result<IpAddr, Error> {
         match self {
             Self::Tailscale => Ok(IpAddr::V4(tailscale_ip()?)),
@@ -29,19 +40,27 @@ impl NetworkMode {
     }
 }
 
+/// Metadata for a device in the same Tailscale network (Tailnet).
 #[derive(Debug, Clone)]
 pub struct Peer {
+    /// Device hostname reported by Tailscale.
     pub hostname: String,
+    /// Primary Tailscale `100.x.y.z` IPv4 address of the peer.
     pub ip: Ipv4Addr,
+    /// Operating system name reported by Tailscale (e.g. `"windows"`, `"android"`, `"linux"`).
     pub os: String,
+    /// Whether the peer is currently online in the Tailnet coordination map.
     pub online: bool,
 }
 
+/// Returns `true` if `ip` is within the Tailscale IPv4 CGNAT range (`100.64.0.0/10`).
 pub fn is_tailscale_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 100 && (64..=127).contains(&o[1])
 }
 
+/// Returns `true` if `ip` belongs to Tailscale IPv4 (`100.64.0.0/10`) or
+/// Tailscale ULA IPv6 (`fd7a:115c:a1e0::/48`).
 pub fn is_tailscale_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_tailscale_v4(v4),
@@ -52,6 +71,7 @@ pub fn is_tailscale_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` if `ip` is a private RFC1918, IPv6 Unique Local, or link-local address.
 pub fn is_lan_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
@@ -59,6 +79,11 @@ pub fn is_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Detects this device's active Tailscale IPv4 address (`100.64.0.0/10`).
+///
+/// Checks `tailscale ip -4` first on desktop systems, then falls back to a zero-packet
+/// UDP kernel routing lookup toward `100.100.100.100:80` (Tailscale MagicDNS), which
+/// also works on Android/iOS and sandboxed environments without a CLI binary.
 pub fn tailscale_ip() -> Result<Ipv4Addr, Error> {
     if let Some(ip) = cli_tailscale_ipv4() {
         return Ok(ip);
@@ -73,6 +98,8 @@ pub fn tailscale_ip() -> Result<Ipv4Addr, Error> {
     }
 }
 
+/// Detects this device's primary private LAN/Wi-Fi IPv4 address using a zero-packet
+/// UDP routing table lookup.
 pub fn lan_ip() -> Result<Ipv4Addr, Error> {
     for target in ["192.168.1.1:80", "10.0.0.1:80", "1.1.1.1:80"] {
         let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
@@ -90,6 +117,8 @@ pub fn lan_ip() -> Result<Ipv4Addr, Error> {
     ))
 }
 
+/// Queries `tailscale status --json` via the local Tailscale CLI and returns all known
+/// peers on the Tailnet.
 pub fn tailscale_peers() -> Result<Vec<Peer>, Error> {
     let raw = run_tailscale_cmd(&["status", "--json"]).ok_or_else(|| {
         Error::NetworkUnavailable("tailscale CLI not found or not running".into())

@@ -1,16 +1,25 @@
+//! Wire types (`Request`, `Response`, `Error`) and HTTP/1.1 TCP framing codec.
+
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 
-const MAX_BODY_SIZE: usize = 16 * 1024 * 1024;
+/// Maximum permitted request or response body size (`16 MiB`).
+pub const MAX_BODY_SIZE: usize = 16 * 1024 * 1024;
 
+/// Error type returned by all fallible operations in `tailscale-rpc`.
 #[derive(Debug)]
 pub enum Error {
+    /// Underlying TCP or OS I/O error.
     Io(io::Error),
+    /// Provided `"host:port"` string could not be resolved to a socket address.
     InvalidAddress(String),
+    /// Malformed HTTP/1.1 framing, status line, headers, or body exceeding [`MAX_BODY_SIZE`].
     Protocol(String),
+    /// Requested network interface (Tailscale or private LAN) is offline or unavailable.
     NetworkUnavailable(String),
+    /// Peer IP is outside the configured [`crate::NetworkMode`] scope.
     UnauthorizedPeer(SocketAddr),
 }
 
@@ -28,35 +37,49 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Incoming peer request delivered to a [`crate::Server`] route or default handler.
 #[derive(Debug, Clone)]
 pub struct Request {
+    /// Uppercase HTTP method (e.g. `"GET"`, `"POST"`, `"PUT"`, `"DELETE"`).
     pub method: String,
+    /// Normalized request path without query string (e.g. `"/sync"`).
     pub path: String,
+    /// Raw URL query string after `?`, or empty if none.
     pub query: String,
+    /// Lowercased header map (e.g. `"content-type"`, `"authorization"`).
     pub headers: HashMap<String, String>,
+    /// Raw request payload bytes (up to [`MAX_BODY_SIZE`]).
     pub body: Vec<u8>,
+    /// Socket address (`IP:port`) of the connected remote peer.
     pub remote_addr: SocketAddr,
 }
 
 impl Request {
+    /// Borrows the request body as a UTF-8 string slice.
     pub fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.body)
     }
 }
 
+/// Outgoing server reply or incoming client reply.
 #[derive(Debug, Clone)]
 pub struct Response {
+    /// HTTP status code (e.g. `200`, `400`, `401`, `403`, `404`, `500`).
     pub status: u16,
+    /// MIME `Content-Type` header value.
     pub content_type: String,
+    /// Raw response payload bytes.
     pub body: Vec<u8>,
 }
 
 impl Response {
+    /// Overrides the HTTP status code while keeping `content_type` and `body`.
     pub fn with_status(mut self, status: u16) -> Self {
         self.status = status;
         self
     }
 
+    /// Creates a `200 OK` response with `application/json; charset=utf-8`.
     pub fn json(body: impl Into<String>) -> Self {
         Self {
             status: 200,
@@ -65,6 +88,7 @@ impl Response {
         }
     }
 
+    /// Creates a `200 OK` response with `text/plain; charset=utf-8`.
     pub fn text(body: impl Into<String>) -> Self {
         Self {
             status: 200,
@@ -73,6 +97,7 @@ impl Response {
         }
     }
 
+    /// Creates a `200 OK` response with `application/octet-stream`.
     pub fn bytes(body: impl Into<Vec<u8>>) -> Self {
         Self {
             status: 200,
@@ -81,6 +106,7 @@ impl Response {
         }
     }
 
+    /// Creates a JSON error response `{"error":"..."}` with the given HTTP status code.
     pub fn error(status: u16, message: impl Into<String>) -> Self {
         let escaped = json_escape(&message.into());
         Self {
@@ -90,6 +116,7 @@ impl Response {
         }
     }
 
+    /// Borrows the response body as a UTF-8 string slice.
     pub fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.body)
     }
