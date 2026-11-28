@@ -1,21 +1,73 @@
-//! Concurrent request/response [`Server`] with bounded concurrency, mutual auth, and E2EE.
+//! Concurrent request/response [`Server`], [`StatefulServer`], and [`RunningServer`].
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::crypto::SecretBytes;
-use crate::discovery::tailscale_ip;
+use crate::discovery::try_tailscale_ip;
 use crate::error::Result;
 use crate::frame::{
     MAX_PAYLOAD_SIZE, STATUS_FORBIDDEN, server_handle, server_reject_early, validate_token,
 };
-use crate::types::{Data, Mode, Reply, Request};
+use crate::types::{Data, Mode, Payload, Reply, Request};
 
 /// Default maximum concurrent in-flight connections (`128`).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
+
+/// Accepted bind targets for [`Server::listen`] and [`Server::spawn`] (`9400`, `"127.0.0.1:9400"`, `SocketAddr`).
+pub trait BindTarget {
+    #[doc(hidden)]
+    fn bind_listener(self, mode: Mode) -> Result<TcpListener>;
+}
+
+impl BindTarget for u16 {
+    fn bind_listener(self, mode: Mode) -> Result<TcpListener> {
+        let ip = match mode {
+            Mode::Tailscale => IpAddr::V4(try_tailscale_ip()?),
+            Mode::Lan | Mode::Any => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        };
+        Ok(TcpListener::bind((ip, self))?)
+    }
+}
+
+impl BindTarget for &str {
+    fn bind_listener(self, _mode: Mode) -> Result<TcpListener> {
+        Ok(TcpListener::bind(self)?)
+    }
+}
+
+impl BindTarget for String {
+    fn bind_listener(self, _mode: Mode) -> Result<TcpListener> {
+        Ok(TcpListener::bind(self.as_str())?)
+    }
+}
+
+impl BindTarget for SocketAddr {
+    fn bind_listener(self, _mode: Mode) -> Result<TcpListener> {
+        Ok(TcpListener::bind(self)?)
+    }
+}
+
+impl BindTarget for (Ipv4Addr, u16) {
+    fn bind_listener(self, _mode: Mode) -> Result<TcpListener> {
+        Ok(TcpListener::bind(self)?)
+    }
+}
+
+impl BindTarget for (IpAddr, u16) {
+    fn bind_listener(self, _mode: Mode) -> Result<TcpListener> {
+        Ok(TcpListener::bind(self)?)
+    }
+}
+
+impl BindTarget for (&str, u16) {
+    fn bind_listener(self, _mode: Mode) -> Result<TcpListener> {
+        Ok(TcpListener::bind(self)?)
+    }
+}
 
 type Handler = Arc<dyn Fn(Request) -> Vec<u8> + Send + Sync + 'static>;
 
@@ -62,16 +114,35 @@ impl Server {
         Self::new(Mode::Any)
     }
 
-    /// Enables mutual challenge-response authentication + `ChaCha20-HMAC-SHA256` E2EE
-    /// derived from `secret` (zeroized in RAM on drop; never transmitted over the network).
-    pub fn token(mut self, secret: impl AsRef<[u8]>) -> Self {
-        self.token = Some(SecretBytes::new(secret.as_ref().to_vec()));
+    /// Attaches shared mutable state `S`, eliminating manual `Arc<Mutex<S>>` boilerplate.
+    pub fn state<S: Send + 'static>(self, initial: S) -> StatefulServer<S> {
+        StatefulServer {
+            inner: self,
+            state: Arc::new(Mutex::new(initial)),
+        }
+    }
+
+    /// Enables mutual authentication + `ChaCha20-HMAC-SHA256` E2EE derived from `secret`.
+    pub fn token(mut self, secret: impl Payload) -> Self {
+        self.token = Some(SecretBytes::new(secret.as_payload().to_vec()));
         self
     }
 
     /// Sets per-connection read/write timeout (default: `10s`).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets per-connection timeout in seconds without needing to import `Duration`.
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout = Duration::from_secs(secs);
+        self
+    }
+
+    /// Sets per-connection timeout in milliseconds without needing to import `Duration`.
+    pub fn timeout_ms(mut self, ms: u64) -> Self {
+        self.timeout = Duration::from_millis(ms);
         self
     }
 
@@ -87,74 +158,248 @@ impl Server {
         self
     }
 
-    /// Binds `port` on the configured [`Mode`] interface and serves requests (blocking).
-    pub fn listen<F, R>(self, port: u16, handler: F) -> Result<()>
+    /// Binds `target` (`9400` port or `"ip:port"` address) and serves requests (blocking, no `?`).
+    pub fn listen<B, F, R>(self, target: B, handler: F)
     where
+        B: BindTarget,
         F: Fn(Request) -> R + Send + Sync + 'static,
         R: Reply,
     {
-        validate_token(self.token.as_ref())?;
-        let bind_ip = self.resolve_bind_ip()?;
-        self.listen_addr((bind_ip, port), handler)
+        self.try_listen(target, handler)
+            .unwrap_or_else(|e| panic!("tailscale-rpc server failed to start: {e}"));
     }
 
-    /// Binds `port` on the configured [`Mode`] interface and serves requests in a background thread.
-    pub fn spawn<F, R>(self, port: u16, handler: F) -> Result<RunningServer>
+    /// Binds `target` (`9400` port or `"ip:port"` address) in a background thread (no `?`).
+    pub fn spawn<B, F, R>(self, target: B, handler: F) -> RunningServer
     where
+        B: BindTarget,
         F: Fn(Request) -> R + Send + Sync + 'static,
         R: Reply,
     {
-        validate_token(self.token.as_ref())?;
-        let bind_ip = self.resolve_bind_ip()?;
-        self.spawn_addr((bind_ip, port), handler)
+        self.try_spawn(target, handler)
+            .unwrap_or_else(|e| panic!("tailscale-rpc server failed to spawn: {e}"))
     }
 
-    /// Binds an explicit socket address and serves requests (blocking).
-    pub fn listen_addr<F, R>(self, addr: impl ToSocketAddrs, handler: F) -> Result<()>
+    /// Binds an explicit socket address and serves requests (blocking, no `?`).
+    pub fn listen_addr<F, R>(self, addr: impl ToSocketAddrs, handler: F)
+    where
+        F: Fn(Request) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        self.try_listen_addr(addr, handler)
+            .unwrap_or_else(|e| panic!("tailscale-rpc server failed to bind address: {e}"));
+    }
+
+    /// Binds an explicit socket address and serves requests in a background thread (no `?`).
+    pub fn spawn_addr<F, R>(self, addr: impl ToSocketAddrs, handler: F) -> RunningServer
+    where
+        F: Fn(Request) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        self.try_spawn_addr(addr, handler)
+            .unwrap_or_else(|e| panic!("tailscale-rpc server failed to spawn on address: {e}"))
+    }
+
+    /// Fallible version of [`Server::listen`] returning `Result<()>`.
+    pub fn try_listen<B, F, R>(self, target: B, handler: F) -> Result<()>
+    where
+        B: BindTarget,
+        F: Fn(Request) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        validate_token(self.token.as_ref())?;
+        let listener = target.bind_listener(self.mode)?;
+        self.serve_bound(listener, handler)
+    }
+
+    /// Fallible version of [`Server::spawn`] returning `Result<RunningServer>`.
+    pub fn try_spawn<B, F, R>(self, target: B, handler: F) -> Result<RunningServer>
+    where
+        B: BindTarget,
+        F: Fn(Request) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        validate_token(self.token.as_ref())?;
+        let listener = target.bind_listener(self.mode)?;
+        self.spawn_bound(listener, handler)
+    }
+
+    /// Fallible version of [`Server::listen_addr`] returning `Result<()>`.
+    pub fn try_listen_addr<F, R>(self, addr: impl ToSocketAddrs, handler: F) -> Result<()>
     where
         F: Fn(Request) -> R + Send + Sync + 'static,
         R: Reply,
     {
         validate_token(self.token.as_ref())?;
-        let listener = TcpListener::bind(addr)?;
-        let shutdown = Arc::new(AtomicBool::new(false));
+        self.serve_bound(TcpListener::bind(addr)?, handler)
+    }
+
+    /// Fallible version of [`Server::spawn_addr`] returning `Result<RunningServer>`.
+    pub fn try_spawn_addr<F, R>(self, addr: impl ToSocketAddrs, handler: F) -> Result<RunningServer>
+    where
+        F: Fn(Request) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        validate_token(self.token.as_ref())?;
+        self.spawn_bound(TcpListener::bind(addr)?, handler)
+    }
+
+    fn serve_bound<F, R>(self, listener: TcpListener, handler: F) -> Result<()>
+    where
+        F: Fn(Request) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
         let h: Handler = Arc::new(move |req| handler(req).into_reply());
-        accept_loop(listener, self, h, shutdown);
+        accept_loop(listener, self, h, Arc::new(AtomicBool::new(false)));
         Ok(())
     }
 
-    /// Binds an explicit socket address and serves requests in a background thread.
-    pub fn spawn_addr<F, R>(self, addr: impl ToSocketAddrs, handler: F) -> Result<RunningServer>
+    fn spawn_bound<F, R>(self, listener: TcpListener, handler: F) -> Result<RunningServer>
     where
         F: Fn(Request) -> R + Send + Sync + 'static,
         R: Reply,
     {
-        validate_token(self.token.as_ref())?;
-        let listener = TcpListener::bind(addr)?;
-        let local_addr = listener.local_addr()?;
+        let addr = listener.local_addr()?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&shutdown);
         let h: Handler = Arc::new(move |req| handler(req).into_reply());
-
         let join = thread::spawn(move || accept_loop(listener, self, h, stop_flag));
         Ok(RunningServer {
-            addr: local_addr,
+            addr,
             shutdown,
             join: Some(join),
         })
     }
+}
 
-    fn resolve_bind_ip(&self) -> Result<IpAddr> {
-        match self.mode {
-            Mode::Tailscale => Ok(IpAddr::V4(tailscale_ip()?)),
-            Mode::Lan | Mode::Any => Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-        }
+/// Server builder carrying managed shared state `S` (`Server::state(initial)`).
+#[derive(Clone)]
+pub struct StatefulServer<S> {
+    inner: Server,
+    state: Arc<Mutex<S>>,
+}
+
+impl<S: Send + 'static> StatefulServer<S> {
+    /// Enables mutual authentication + `ChaCha20-HMAC-SHA256` E2EE derived from `secret`.
+    pub fn token(mut self, secret: impl Payload) -> Self {
+        self.inner = self.inner.token(secret);
+        self
+    }
+
+    /// Sets per-connection read/write timeout.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.inner = self.inner.timeout(timeout);
+        self
+    }
+
+    /// Sets per-connection timeout in seconds.
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        self.inner = self.inner.timeout_secs(secs);
+        self
+    }
+
+    /// Sets per-connection timeout in milliseconds.
+    pub fn timeout_ms(mut self, ms: u64) -> Self {
+        self.inner = self.inner.timeout_ms(ms);
+        self
+    }
+
+    /// Caps maximum request/response payload size in bytes.
+    pub fn max_payload(mut self, bytes: usize) -> Self {
+        self.inner = self.inner.max_payload(bytes);
+        self
+    }
+
+    /// Caps maximum simultaneous client connections.
+    pub fn max_connections(mut self, limit: usize) -> Self {
+        self.inner = self.inner.max_connections(limit);
+        self
+    }
+
+    /// Binds `target` (`9400` port or `"ip:port"` address) and serves stateful requests (blocking, no `?`).
+    pub fn listen<B, F, R>(self, target: B, handler: F)
+    where
+        B: BindTarget,
+        F: Fn(Request, &mut S) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        let st = self.state;
+        self.inner.listen(target, move |req| {
+            let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+            handler(req, &mut *guard)
+        });
+    }
+
+    /// Binds `target` (`9400` port or `"ip:port"` address) in the background (no `?`).
+    pub fn spawn<B, F, R>(self, target: B, handler: F) -> RunningServer
+    where
+        B: BindTarget,
+        F: Fn(Request, &mut S) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        let st = self.state;
+        self.inner.spawn(target, move |req| {
+            let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+            handler(req, &mut *guard)
+        })
+    }
+
+    /// Binds an explicit socket address and serves stateful requests (blocking, no `?`).
+    pub fn listen_addr<F, R>(self, addr: impl ToSocketAddrs, handler: F)
+    where
+        F: Fn(Request, &mut S) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        let st = self.state;
+        self.inner.listen_addr(addr, move |req| {
+            let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+            handler(req, &mut *guard)
+        });
+    }
+
+    /// Binds an explicit socket address in the background (no `?`).
+    pub fn spawn_addr<F, R>(self, addr: impl ToSocketAddrs, handler: F) -> RunningServer
+    where
+        F: Fn(Request, &mut S) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        let st = self.state;
+        self.inner.spawn_addr(addr, move |req| {
+            let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+            handler(req, &mut *guard)
+        })
+    }
+
+    /// Fallible version of [`StatefulServer::listen`].
+    pub fn try_listen<B, F, R>(self, target: B, handler: F) -> Result<()>
+    where
+        B: BindTarget,
+        F: Fn(Request, &mut S) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        let st = self.state;
+        self.inner.try_listen(target, move |req| {
+            let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+            handler(req, &mut *guard)
+        })
+    }
+
+    /// Fallible version of [`StatefulServer::spawn`].
+    pub fn try_spawn<B, F, R>(self, target: B, handler: F) -> Result<RunningServer>
+    where
+        B: BindTarget,
+        F: Fn(Request, &mut S) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        let st = self.state;
+        self.inner.try_spawn(target, move |req| {
+            let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+            handler(req, &mut *guard)
+        })
     }
 }
 
-/// Handle to a background [`Server`] started with [`Server::spawn`].
-///
-/// Automatically stops the listener when dropped.
+/// Handle to a background [`Server`] started with [`Server::spawn`] or [`crate::spawn`].
 pub struct RunningServer {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
@@ -165,6 +410,11 @@ impl RunningServer {
     /// Returns the local `IP:port` the server is bound to.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Returns the bound TCP port number.
+    pub fn port(&self) -> u16 {
+        self.addr.port()
     }
 
     /// Signals the background server to stop and waits for the accept thread to exit.

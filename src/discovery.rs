@@ -35,11 +35,38 @@ pub fn is_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Detects this device's active Tailscale IPv4 address (`100.x.y.z`).
+/// Returns this device's active Tailscale IPv4 as a `String` (or `""` if Tailscale is offline).
 ///
-/// If an installed Tailscale CLI explicitly reports that Tailscale is stopped, this fails closed
-/// instead of misidentifying an ISP CGNAT (`100.64.0.0/10`) interface as Tailscale.
-pub fn tailscale_ip() -> Result<Ipv4Addr> {
+/// Never panics and requires no `?` operator. Use [`try_tailscale_ip`] if you want `Result<Ipv4Addr>`.
+pub fn tailscale_ip() -> String {
+    try_tailscale_ip()
+        .map(|ip| ip.to_string())
+        .unwrap_or_default()
+}
+
+/// Returns this device's active Wi-Fi/LAN IPv4 as a `String` (or `""` if offline).
+///
+/// Never panics and requires no `?` operator. Use [`try_lan_ip`] if you want `Result<Ipv4Addr>`.
+pub fn lan_ip() -> String {
+    try_lan_ip().map(|ip| ip.to_string()).unwrap_or_default()
+}
+
+/// Lists all peer devices in the active Tailscale account (returns an empty `Vec` if unavailable).
+///
+/// Never panics and requires no `?` operator. Use [`try_peers`] if you want `Result<Vec<Peer>>`.
+pub fn peers() -> Vec<Peer> {
+    try_peers().unwrap_or_default()
+}
+
+/// Finds a specific Tailscale peer by hostname or MagicDNS name (returns `None` if not found or ambiguous).
+///
+/// Use [`try_find_peer`] if you want detailed `Result<Peer>` errors.
+pub fn find_peer(query: &str) -> Option<Peer> {
+    try_find_peer(query).ok()
+}
+
+/// Fallible version of [`tailscale_ip`] returning `Result<Ipv4Addr>`.
+pub fn try_tailscale_ip() -> Result<Ipv4Addr> {
     match run_tailscale_cli(&["ip", "-4"]) {
         CliOutcome::Success(out) => {
             for line in out.lines() {
@@ -69,8 +96,8 @@ pub fn tailscale_ip() -> Result<Ipv4Addr> {
     }
 }
 
-/// Detects this device's active private Wi-Fi / LAN IPv4 address.
-pub fn lan_ip() -> Result<Ipv4Addr> {
+/// Fallible version of [`lan_ip`] returning `Result<Ipv4Addr>`.
+pub fn try_lan_ip() -> Result<Ipv4Addr> {
     for probe in ["192.168.1.1:80", "10.0.0.1:80", "172.16.0.1:80", "1.1.1.1:80"] {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
             && sock.connect(probe).is_ok()
@@ -85,8 +112,8 @@ pub fn lan_ip() -> Result<Ipv4Addr> {
     ))
 }
 
-/// Lists all peer devices registered in the active Tailscale account.
-pub fn peers() -> Result<Vec<Peer>> {
+/// Fallible version of [`peers`] returning `Result<Vec<Peer>>`.
+pub fn try_peers() -> Result<Vec<Peer>> {
     match run_tailscale_cli(&["status", "--json"]) {
         CliOutcome::Success(raw) => Ok(parse_peers(&raw)),
         CliOutcome::DaemonStopped => Err(Error::NetworkUnavailable(
@@ -98,13 +125,13 @@ pub fn peers() -> Result<Vec<Peer>> {
     }
 }
 
-/// Finds a specific Tailscale peer by device name or MagicDNS hostname (case-insensitive).
-pub fn find_peer(query: &str) -> Result<Peer> {
+/// Fallible version of [`find_peer`] returning `Result<Peer>`.
+pub fn try_find_peer(query: &str) -> Result<Peer> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return Err(Error::PeerNotFound(query.into()));
     }
-    let list = peers()?;
+    let list = try_peers()?;
 
     let mut exact: Vec<Peer> = list
         .iter()
@@ -157,7 +184,6 @@ enum CliOutcome {
     BinaryMissing,
 }
 
-/// Executes Tailscale CLI only from trusted system paths on Windows (preventing CWE-426 CWD hijacking).
 fn run_tailscale_cli(args: &[&str]) -> CliOutcome {
     #[cfg(target_os = "windows")]
     let candidates: &[&str] = &[
