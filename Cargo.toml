@@ -1,0 +1,11 @@
+[package]
+name = "tailscale-rpc"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-dependency request/response connectivity library over Tailscale and LAN"
+readme = "README.md"
+keywords = ["tailscale", "rpc", "networking", "p2p", "lan"]
+categories = ["network-programming"]
+
+[dependencies]
