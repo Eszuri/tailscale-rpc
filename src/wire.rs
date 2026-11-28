@@ -1,4 +1,4 @@
-//! Wire types (`Request`, `Response`, `Error`) and HTTP/1.1 TCP framing codec.
+//! Wire types (`Request`, `Response`, `Error`), conversion traits, and HTTP/1.1 codec.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -13,11 +13,11 @@ pub const MAX_BODY_SIZE: usize = 16 * 1024 * 1024;
 pub enum Error {
     /// Underlying TCP or OS I/O error.
     Io(io::Error),
-    /// Provided `"host:port"` string could not be resolved to a socket address.
+    /// Provided endpoint string could not be resolved to a socket address.
     InvalidAddress(String),
     /// Malformed HTTP/1.1 framing, status line, headers, or body exceeding [`MAX_BODY_SIZE`].
     Protocol(String),
-    /// Requested network interface (Tailscale or private LAN) is offline or unavailable.
+    /// Requested network interface or peer is offline or unavailable.
     NetworkUnavailable(String),
     /// Peer IP is outside the configured [`crate::NetworkMode`] scope.
     UnauthorizedPeer(SocketAddr),
@@ -37,27 +37,49 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Incoming peer request delivered to a [`crate::Server`] route or default handler.
+/// Incoming peer request delivered to a [`crate::Server`] handler.
 #[derive(Debug, Clone)]
 pub struct Request {
-    /// Uppercase HTTP method (e.g. `"GET"`, `"POST"`, `"PUT"`, `"DELETE"`).
+    /// Uppercase HTTP method (e.g. `"GET"`, `"POST"`).
     pub method: String,
     /// Normalized request path without query string (e.g. `"/sync"`).
     pub path: String,
     /// Raw URL query string after `?`, or empty if none.
     pub query: String,
-    /// Lowercased header map (e.g. `"content-type"`, `"authorization"`).
+    /// Lowercased header map.
     pub headers: HashMap<String, String>,
-    /// Raw request payload bytes (up to [`MAX_BODY_SIZE`]).
+    /// Raw request payload bytes.
     pub body: Vec<u8>,
-    /// Socket address (`IP:port`) of the connected remote peer.
+    /// Socket address (`IP:port`) of the remote peer.
     pub remote_addr: SocketAddr,
 }
 
 impl Request {
-    /// Borrows the request body as a UTF-8 string slice.
-    pub fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
+    /// Returns the body as `&str`, or `""` if it is not valid UTF-8.
+    pub fn text(&self) -> &str {
+        std::str::from_utf8(&self.body).unwrap_or("")
+    }
+
+    /// Strictly validates and borrows the body as UTF-8 `&str`.
+    pub fn try_text(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.body)
+    }
+
+    /// Case-insensitive header lookup.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
+    }
+
+    /// Looks up a key from the URL query string (e.g. `"?id=42"` -> `Some("42")`).
+    pub fn query_param(&self, key: &str) -> Option<&str> {
+        for pair in self.query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == key
+            {
+                return Some(v);
+            }
+        }
+        None
     }
 }
 
@@ -73,13 +95,18 @@ pub struct Response {
 }
 
 impl Response {
+    /// Returns `true` if `status` is in `200..300`.
+    pub fn is_ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
     /// Overrides the HTTP status code while keeping `content_type` and `body`.
     pub fn with_status(mut self, status: u16) -> Self {
         self.status = status;
         self
     }
 
-    /// Creates a `200 OK` response with `application/json; charset=utf-8`.
+    /// Creates a `200 OK` JSON response (`application/json; charset=utf-8`).
     pub fn json(body: impl Into<String>) -> Self {
         Self {
             status: 200,
@@ -88,8 +115,8 @@ impl Response {
         }
     }
 
-    /// Creates a `200 OK` response with `text/plain; charset=utf-8`.
-    pub fn text(body: impl Into<String>) -> Self {
+    /// Creates a `200 OK` UTF-8 text response (`text/plain; charset=utf-8`).
+    pub fn text_reply(body: impl Into<String>) -> Self {
         Self {
             status: 200,
             content_type: "text/plain; charset=utf-8".into(),
@@ -97,7 +124,7 @@ impl Response {
         }
     }
 
-    /// Creates a `200 OK` response with `application/octet-stream`.
+    /// Creates a `200 OK` binary response (`application/octet-stream`).
     pub fn bytes(body: impl Into<Vec<u8>>) -> Self {
         Self {
             status: 200,
@@ -106,7 +133,7 @@ impl Response {
         }
     }
 
-    /// Creates a JSON error response `{"error":"..."}` with the given HTTP status code.
+    /// Creates a JSON error response `{"error":"..."}` with the given status code.
     pub fn error(status: u16, message: impl Into<String>) -> Self {
         let escaped = json_escape(&message.into());
         Self {
@@ -116,9 +143,142 @@ impl Response {
         }
     }
 
-    /// Borrows the response body as a UTF-8 string slice.
-    pub fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
+    /// Returns the response body as `&str`, or `""` if binary/non-UTF-8.
+    pub fn text(&self) -> &str {
+        std::str::from_utf8(&self.body).unwrap_or("")
+    }
+
+    /// Strictly validates and borrows the response body as UTF-8 `&str`.
+    pub fn try_text(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.body)
+    }
+}
+
+impl fmt::Display for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
+/// Shorthand constructor for a `200 OK` JSON [`Response`].
+pub fn json(body: impl Into<String>) -> Response {
+    Response::json(body)
+}
+
+/// Converts handler return values (`&str`, `String`, `Vec<u8>`, `(u16, T)`, `Result<T, E>`, `()`)
+/// directly into a [`Response`].
+pub trait IntoResponse {
+    /// Converts `self` into a [`Response`].
+    fn into_response(self) -> Response;
+}
+
+impl IntoResponse for Response {
+    fn into_response(self) -> Response {
+        self
+    }
+}
+
+impl IntoResponse for &str {
+    fn into_response(self) -> Response {
+        Response::text_reply(self)
+    }
+}
+
+impl IntoResponse for String {
+    fn into_response(self) -> Response {
+        Response::text_reply(self)
+    }
+}
+
+impl IntoResponse for Vec<u8> {
+    fn into_response(self) -> Response {
+        Response::bytes(self)
+    }
+}
+
+impl IntoResponse for &[u8] {
+    fn into_response(self) -> Response {
+        Response::bytes(self.to_vec())
+    }
+}
+
+impl<const N: usize> IntoResponse for [u8; N] {
+    fn into_response(self) -> Response {
+        Response::bytes(self.to_vec())
+    }
+}
+
+impl IntoResponse for () {
+    fn into_response(self) -> Response {
+        Response {
+            status: 204,
+            content_type: "text/plain".into(),
+            body: Vec::new(),
+        }
+    }
+}
+
+impl<R: IntoResponse> IntoResponse for (u16, R) {
+    fn into_response(self) -> Response {
+        self.1.into_response().with_status(self.0)
+    }
+}
+
+impl<R: IntoResponse, E: fmt::Display> IntoResponse for Result<R, E> {
+    fn into_response(self) -> Response {
+        match self {
+            Ok(r) => r.into_response(),
+            Err(e) => Response::error(500, e.to_string()),
+        }
+    }
+}
+
+/// Converts outgoing client payloads (`&str`, `String`, `&[u8]`, `Vec<u8>`, `[u8; N]`)
+/// into a `(Content-Type, Vec<u8>)` pair.
+pub trait IntoBody {
+    /// Extracts MIME content type and raw payload bytes.
+    fn into_body(self) -> (&'static str, Vec<u8>);
+}
+
+impl IntoBody for &str {
+    fn into_body(self) -> (&'static str, Vec<u8>) {
+        ("text/plain; charset=utf-8", self.as_bytes().to_vec())
+    }
+}
+
+impl IntoBody for String {
+    fn into_body(self) -> (&'static str, Vec<u8>) {
+        ("text/plain; charset=utf-8", self.into_bytes())
+    }
+}
+
+impl IntoBody for &String {
+    fn into_body(self) -> (&'static str, Vec<u8>) {
+        ("text/plain; charset=utf-8", self.as_bytes().to_vec())
+    }
+}
+
+impl IntoBody for &[u8] {
+    fn into_body(self) -> (&'static str, Vec<u8>) {
+        ("application/octet-stream", self.to_vec())
+    }
+}
+
+impl IntoBody for Vec<u8> {
+    fn into_body(self) -> (&'static str, Vec<u8>) {
+        ("application/octet-stream", self)
+    }
+}
+
+impl<const N: usize> IntoBody for [u8; N] {
+    fn into_body(self) -> (&'static str, Vec<u8>) {
+        ("application/octet-stream", self.to_vec())
+    }
+}
+
+impl<const N: usize> IntoBody for &[u8; N] {
+    fn into_body(self) -> (&'static str, Vec<u8>) {
+        ("application/octet-stream", self.to_vec())
     }
 }
 
@@ -305,6 +465,7 @@ fn parse_content_length(headers: &HashMap<String, String>) -> Result<usize, Erro
 fn status_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
+        201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
