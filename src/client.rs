@@ -1,212 +1,167 @@
-//! Ergonomic peer client with multi-endpoint failover and hostname lookup.
+//! Peer [`Client`] with mutual server authentication, E2EE, and LAN-to-Tailscale failover.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use crate::network::tailscale_peers;
-use crate::wire::{Error, IntoBody, Response, read_http_response, write_http_request};
+use crate::crypto::SecretBytes;
+use crate::discovery::find_peer;
+use crate::error::{Error, Result};
+use crate::frame::{MAX_PAYLOAD_SIZE, client_exchange, validate_token};
+use crate::types::Data;
 
-/// Converts common endpoint representations (`"ip:port"`, `SocketAddr`, `(Ipv4Addr, u16)`,
-/// `(&str, u16)`) into an endpoint string for [`Client::new`].
-pub trait ToEndpoint {
+/// Converts common target formats (`"ip:port"`, `SocketAddr`, `(ip, port)`) into an endpoint string.
+pub trait IntoEndpoint {
     /// Formats `self` as `"host:port"`.
-    fn to_endpoint(&self) -> String;
+    fn into_endpoint(self) -> String;
 }
 
-impl ToEndpoint for &str {
-    fn to_endpoint(&self) -> String {
-        (*self).to_string()
-    }
-}
-
-impl ToEndpoint for String {
-    fn to_endpoint(&self) -> String {
-        self.clone()
-    }
-}
-
-impl ToEndpoint for &String {
-    fn to_endpoint(&self) -> String {
-        (*self).clone()
-    }
-}
-
-impl ToEndpoint for SocketAddr {
-    fn to_endpoint(&self) -> String {
+impl IntoEndpoint for &str {
+    fn into_endpoint(self) -> String {
         self.to_string()
     }
 }
 
-impl ToEndpoint for (Ipv4Addr, u16) {
-    fn to_endpoint(&self) -> String {
+impl IntoEndpoint for String {
+    fn into_endpoint(self) -> String {
+        self
+    }
+}
+
+impl IntoEndpoint for &String {
+    fn into_endpoint(self) -> String {
+        self.clone()
+    }
+}
+
+impl IntoEndpoint for SocketAddr {
+    fn into_endpoint(self) -> String {
+        self.to_string()
+    }
+}
+
+impl IntoEndpoint for (Ipv4Addr, u16) {
+    fn into_endpoint(self) -> String {
         format!("{}:{}", self.0, self.1)
     }
 }
 
-impl ToEndpoint for (IpAddr, u16) {
-    fn to_endpoint(&self) -> String {
+impl IntoEndpoint for (IpAddr, u16) {
+    fn into_endpoint(self) -> String {
         SocketAddr::new(self.0, self.1).to_string()
     }
 }
 
-impl ToEndpoint for (&str, u16) {
-    fn to_endpoint(&self) -> String {
+impl IntoEndpoint for (&str, u16) {
+    fn into_endpoint(self) -> String {
         format!("{}:{}", self.0, self.1)
     }
 }
 
-/// Request/response client supporting single endpoints, Tailnet peer names, and
-/// automatic LAN-to-Tailscale failover.
+/// Request/response client for sending encrypted, authenticated data to a specific peer.
 #[derive(Debug, Clone)]
 pub struct Client {
-    endpoints: Vec<String>,
+    primary: String,
+    fallback: Option<String>,
+    token: Option<SecretBytes>,
     timeout: Duration,
-    probe_timeout: Duration,
-    auth_token: Option<String>,
+    lan_probe_timeout: Duration,
+    max_payload: usize,
 }
 
 impl Client {
-    /// Creates a [`Client`] targeting `endpoint` (accepts `"100.x.y.z:9400"`, `SocketAddr`,
-    /// `(ip, port)`, or `("magicdns-name", port)`).
-    pub fn new(endpoint: impl ToEndpoint) -> Self {
+    /// Creates a [`Client`] targeting a specific `"ip:port"` or `SocketAddr`.
+    pub fn new(target: impl IntoEndpoint) -> Self {
         Self {
-            endpoints: vec![endpoint.to_endpoint()],
+            primary: target.into_endpoint(),
+            fallback: None,
+            token: None,
             timeout: Duration::from_secs(10),
-            probe_timeout: Duration::from_millis(450),
-            auth_token: None,
+            lan_probe_timeout: Duration::from_millis(500),
+            max_payload: MAX_PAYLOAD_SIZE,
         }
     }
 
-    /// Creates a [`Client`] that tries multiple endpoints in order (e.g. local Wi-Fi IP first
-    /// with a fast `450ms` probe, then Tailscale IP with full timeout).
-    pub fn failover<I, E>(endpoints: I) -> Self
-    where
-        I: IntoIterator<Item = E>,
-        E: ToEndpoint,
-    {
+    /// Creates a [`Client`] targeting a specific Tailscale device by its name (e.g. `"realme 14 5G"`).
+    pub fn peer(device_name: &str, port: u16) -> Result<Self> {
+        let p = find_peer(device_name)?;
+        Ok(Self::new((p.ip, port)))
+    }
+
+    /// Creates a dual-path [`Client`] that tries `lan_target` (Wi-Fi/LAN) first and
+    /// automatically falls back to `tailscale_target` when on different networks.
+    ///
+    /// Note: only transport/connection failures on `lan_target` fall back; authentication
+    /// rejections (`Unauthorized` / `ForbiddenPeer`) are returned immediately.
+    pub fn dual(lan_target: impl IntoEndpoint, tailscale_target: impl IntoEndpoint) -> Self {
         Self {
-            endpoints: endpoints.into_iter().map(|e| e.to_endpoint()).collect(),
+            primary: lan_target.into_endpoint(),
+            fallback: Some(tailscale_target.into_endpoint()),
+            token: None,
             timeout: Duration::from_secs(10),
-            probe_timeout: Duration::from_millis(450),
-            auth_token: None,
+            lan_probe_timeout: Duration::from_millis(500),
+            max_payload: MAX_PAYLOAD_SIZE,
         }
     }
 
-    /// Resolves an online Tailnet peer by device `hostname` (via `tailscale status` or MagicDNS)
-    /// and creates a [`Client`] targeting `port`.
-    pub fn peer(hostname: &str, port: u16) -> Result<Self, Error> {
-        if let Ok(list) = tailscale_peers()
-            && let Some(p) = list
-                .into_iter()
-                .find(|p| p.online && p.hostname.eq_ignore_ascii_case(hostname))
-        {
-            return Ok(Self::new((p.ip, port)));
-        }
-        let candidate = format!("{hostname}:{port}");
-        if candidate.to_socket_addrs().is_ok() {
-            return Ok(Self::new(candidate));
-        }
-        Err(Error::NetworkUnavailable(format!(
-            "peer '{hostname}' not found or offline"
-        )))
+    /// Enables mutual challenge-response authentication + `ChaCha20-HMAC-SHA256` E2EE
+    /// matching [`crate::Server::token`] (zeroized in RAM on drop; never sent on the wire).
+    pub fn token(mut self, secret: impl AsRef<[u8]>) -> Self {
+        self.token = Some(SecretBytes::new(secret.as_ref().to_vec()));
+        self
     }
 
-    /// Sets the primary connect, read, and write timeout (`10s` default).
+    /// Sets connection and I/O timeout (default: `10s`).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// Attaches a permanent static `Authorization: Bearer <token>` header.
-    pub fn token(mut self, token: impl Into<String>) -> Self {
-        self.auth_token = Some(token.into());
+    /// Caps maximum accepted response/request payload size (default & ceiling: `16 MiB`).
+    pub fn max_payload(mut self, bytes: usize) -> Self {
+        self.max_payload = bytes.clamp(1, MAX_PAYLOAD_SIZE);
         self
     }
 
-    /// Sends `body` (`&str`, `String`, `&[u8]`, `Vec<u8>`, `[u8; N]`) via `POST /`.
-    pub fn request(&self, body: impl IntoBody) -> Result<Response, Error> {
-        let (ct, bytes) = body.into_body();
-        self.send("POST", "/", ct, &bytes)
-    }
-
-    /// Sends a `GET` request to `path`.
-    pub fn get(&self, path: &str) -> Result<Response, Error> {
-        self.send("GET", path, "", &[])
-    }
-
-    /// Sends `body` (`&str`, `String`, `&[u8]`, `Vec<u8>`, `[u8; N]`) via `POST <path>`.
-    pub fn post(&self, path: &str, body: impl IntoBody) -> Result<Response, Error> {
-        let (ct, bytes) = body.into_body();
-        self.send("POST", path, ct, &bytes)
-    }
-
-    /// Sends a JSON string via `POST <path>` (`application/json; charset=utf-8`).
-    pub fn json(&self, path: &str, json_body: impl AsRef<str>) -> Result<Response, Error> {
-        self.send(
-            "POST",
-            path,
-            "application/json; charset=utf-8",
-            json_body.as_ref().as_bytes(),
-        )
-    }
-
-    /// Sends a custom HTTP `method`, `path`, `content_type`, and raw `body`.
-    pub fn send(
-        &self,
-        method: &str,
-        path: &str,
-        content_type: &str,
-        body: &[u8],
-    ) -> Result<Response, Error> {
-        let total = self.endpoints.len();
-        if total == 0 {
-            return Err(Error::InvalidAddress("no endpoint configured".into()));
-        }
-
-        let mut last_err = None;
-        for (idx, ep) in self.endpoints.iter().enumerate() {
-            let conn_timeout = if idx + 1 < total {
-                self.probe_timeout
-            } else {
-                self.timeout
-            };
-            match self.send_single(ep, conn_timeout, method, path, content_type, body) {
-                Ok(resp) => return Ok(resp),
-                Err(e) => last_err = Some(e),
+    /// Verifies the peer, encrypts & sends `data`, and returns the decrypted [`Data`] reply.
+    pub fn send(&self, data: impl AsRef<[u8]>) -> Result<Data> {
+        validate_token(self.token.as_ref())?;
+        let payload = data.as_ref();
+        if let Some(ref fb) = self.fallback {
+            match self.send_once(&self.primary, self.lan_probe_timeout, payload) {
+                Ok(reply) => return Ok(reply),
+                Err(Error::Io(_)) | Err(Error::InvalidAddress(_)) => {
+                    return self.send_once(fb, self.timeout, payload);
+                }
+                Err(sec_err) => return Err(sec_err),
             }
         }
-        Err(last_err.unwrap_or_else(|| Error::InvalidAddress("no endpoint reachable".into())))
+        self.send_once(&self.primary, self.timeout, payload)
     }
 
-    fn send_single(
-        &self,
-        ep: &str,
-        conn_timeout: Duration,
-        method: &str,
-        path: &str,
-        content_type: &str,
-        body: &[u8],
-    ) -> Result<Response, Error> {
-        let addr = ep
-            .to_socket_addrs()
-            .map_err(Error::Io)?
-            .next()
-            .ok_or_else(|| Error::InvalidAddress(ep.into()))?;
+    fn send_once(&self, endpoint: &str, connect_timeout: Duration, payload: &[u8]) -> Result<Data> {
+        let addr = resolve_first(endpoint)?;
+        let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
+        stream.set_nodelay(true)?;
 
-        let mut stream = TcpStream::connect_timeout(&addr, conn_timeout).map_err(Error::Io)?;
-        stream.set_read_timeout(Some(self.timeout)).map_err(Error::Io)?;
-        stream.set_write_timeout(Some(self.timeout)).map_err(Error::Io)?;
-        stream.set_nodelay(true).map_err(Error::Io)?;
-
-        write_http_request(
-            &mut stream,
-            ep,
-            method,
-            path,
-            content_type,
-            self.auth_token.as_deref(),
-            body,
-        )?;
-        read_http_response(&mut stream)
+        client_exchange(&mut stream, self.token.as_ref(), payload, self.max_payload)
     }
+}
+
+fn resolve_first(endpoint: &str) -> Result<SocketAddr> {
+    let mut addr = endpoint
+        .to_socket_addrs()
+        .map_err(|_| Error::InvalidAddress(endpoint.into()))?
+        .next()
+        .ok_or_else(|| Error::InvalidAddress(endpoint.into()))?;
+    if addr.ip().is_unspecified() {
+        let ip = if addr.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        };
+        addr.set_ip(ip);
+    }
+    Ok(addr)
 }

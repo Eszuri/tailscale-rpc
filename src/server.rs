@@ -1,328 +1,249 @@
-//! Concurrent TCP server with [`IntoResponse`] handlers and built-in state management.
+//! Concurrent request/response [`Server`] with bounded concurrency, mutual auth, and E2EE.
 
-use std::collections::HashMap;
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::network::NetworkMode;
-use crate::wire::{Error, IntoResponse, Request, Response, read_http_request, write_http_response};
+use crate::crypto::SecretBytes;
+use crate::discovery::tailscale_ip;
+use crate::error::Result;
+use crate::frame::{
+    MAX_PAYLOAD_SIZE, STATUS_FORBIDDEN, server_handle, server_reject_early, validate_token,
+};
+use crate::types::{Data, Mode, Reply, Request};
 
-/// Thread-safe stateless request handler callback signature.
-pub type HandlerFn = Arc<dyn Fn(&Request) -> Response + Send + Sync + 'static>;
+/// Default maximum concurrent in-flight connections (`128`).
+pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
-/// Builder and router for accepting peer requests over Tailscale, LAN, or both.
-#[derive(Clone, Default)]
+type Handler = Arc<dyn Fn(Request) -> Vec<u8> + Send + Sync + 'static>;
+
+/// Request/response server over Tailscale, Wi-Fi/LAN, or both.
+#[derive(Debug, Clone)]
 pub struct Server {
-    mode: NetworkMode,
-    routes: HashMap<String, HandlerFn>,
-    default_handler: Option<HandlerFn>,
-    auth_token: Option<String>,
+    mode: Mode,
+    token: Option<SecretBytes>,
+    timeout: Duration,
+    max_payload: usize,
+    max_connections: usize,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Self::new(Mode::Tailscale)
+    }
 }
 
 impl Server {
-    /// Creates a new [`Server`] defaulting to [`NetworkMode::Tailscale`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates a [`Server`] pre-configured with [`NetworkMode::Tailscale`].
-    pub fn tailscale() -> Self {
-        Self::new().mode(NetworkMode::Tailscale)
-    }
-
-    /// Creates a [`Server`] pre-configured with [`NetworkMode::Lan`] (local Wi-Fi/LAN).
-    pub fn lan() -> Self {
-        Self::new().mode(NetworkMode::Lan)
-    }
-
-    /// Creates a [`Server`] pre-configured with [`NetworkMode::Any`] (both Wi-Fi/LAN and Tailscale).
-    pub fn any() -> Self {
-        Self::new().mode(NetworkMode::Any)
-    }
-
-    /// Attaches managed shared state `S`, returning a [`StateServer<S>`] whose handlers
-    /// receive `(&Request, &mut S)` without manual `Arc<Mutex<S>>` boilerplate.
-    pub fn with_state<S: Send + 'static>(self, initial: S) -> StateServer<S> {
-        StateServer {
-            inner: self,
-            state: Arc::new(Mutex::new(initial)),
+    /// Creates a new [`Server`] with the specified network [`Mode`].
+    pub fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            token: None,
+            timeout: Duration::from_secs(10),
+            max_payload: MAX_PAYLOAD_SIZE,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
         }
     }
 
-    /// Sets which network interface to bind and which peer IP ranges to accept.
-    pub fn mode(mut self, mode: NetworkMode) -> Self {
-        self.mode = mode;
+    /// Shortcut for `Server::new(Mode::Tailscale)`.
+    pub fn tailscale() -> Self {
+        Self::new(Mode::Tailscale)
+    }
+
+    /// Shortcut for `Server::new(Mode::Lan)` (local Wi-Fi / LAN).
+    pub fn lan() -> Self {
+        Self::new(Mode::Lan)
+    }
+
+    /// Shortcut for `Server::new(Mode::Any)` (both Wi-Fi/LAN and Tailscale).
+    pub fn any() -> Self {
+        Self::new(Mode::Any)
+    }
+
+    /// Enables mutual challenge-response authentication + `ChaCha20-HMAC-SHA256` E2EE
+    /// derived from `secret` (zeroized in RAM on drop; never transmitted over the network).
+    pub fn token(mut self, secret: impl AsRef<[u8]>) -> Self {
+        self.token = Some(SecretBytes::new(secret.as_ref().to_vec()));
         self
     }
 
-    /// Enforces permanent static `Authorization: Bearer <token>` authentication.
-    pub fn token(mut self, token: impl Into<String>) -> Self {
-        self.auth_token = Some(token.into());
+    /// Sets per-connection read/write timeout (default: `10s`).
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 
-    /// Registers a handler for an exact URL path returning any [`IntoResponse`] value.
-    pub fn route<F, R>(mut self, path: &str, handler: F) -> Self
+    /// Caps maximum request/response payload size in bytes (default & ceiling: `16 MiB`).
+    pub fn max_payload(mut self, bytes: usize) -> Self {
+        self.max_payload = bytes.clamp(1, MAX_PAYLOAD_SIZE);
+        self
+    }
+
+    /// Caps maximum simultaneous client connections (default: `128`).
+    pub fn max_connections(mut self, limit: usize) -> Self {
+        self.max_connections = limit.max(1);
+        self
+    }
+
+    /// Binds `port` on the configured [`Mode`] interface and serves requests (blocking).
+    pub fn listen<F, R>(self, port: u16, handler: F) -> Result<()>
     where
-        F: Fn(&Request) -> R + Send + Sync + 'static,
-        R: IntoResponse,
+        F: Fn(Request) -> R + Send + Sync + 'static,
+        R: Reply,
     {
-        let norm = normalize_path(path);
-        self.routes
-            .insert(norm, Arc::new(move |req| handler(req).into_response()));
-        self
+        validate_token(self.token.as_ref())?;
+        let bind_ip = self.resolve_bind_ip()?;
+        self.listen_addr((bind_ip, port), handler)
     }
 
-    /// Registers a catch-all handler returning any [`IntoResponse`] value.
-    pub fn on_request<F, R>(mut self, handler: F) -> Self
+    /// Binds `port` on the configured [`Mode`] interface and serves requests in a background thread.
+    pub fn spawn<F, R>(self, port: u16, handler: F) -> Result<RunningServer>
     where
-        F: Fn(&Request) -> R + Send + Sync + 'static,
-        R: IntoResponse,
+        F: Fn(Request) -> R + Send + Sync + 'static,
+        R: Reply,
     {
-        self.default_handler = Some(Arc::new(move |req| handler(req).into_response()));
-        self
+        validate_token(self.token.as_ref())?;
+        let bind_ip = self.resolve_bind_ip()?;
+        self.spawn_addr((bind_ip, port), handler)
     }
 
-    /// Binds to `port` on the selected [`NetworkMode`] interface and serves blocking.
-    pub fn serve(self, port: u16) -> Result<(), Error> {
-        self.bind(port)?.run_blocking()
+    /// Binds an explicit socket address and serves requests (blocking).
+    pub fn listen_addr<F, R>(self, addr: impl ToSocketAddrs, handler: F) -> Result<()>
+    where
+        F: Fn(Request) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        validate_token(self.token.as_ref())?;
+        let listener = TcpListener::bind(addr)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let h: Handler = Arc::new(move |req| handler(req).into_reply());
+        accept_loop(listener, self, h, shutdown);
+        Ok(())
     }
 
-    /// Binds to `port` on the selected [`NetworkMode`] interface and spawns in the background.
-    pub fn start(self, port: u16) -> Result<RunningServer, Error> {
-        Ok(self.bind(port)?.spawn())
-    }
+    /// Binds an explicit socket address and serves requests in a background thread.
+    pub fn spawn_addr<F, R>(self, addr: impl ToSocketAddrs, handler: F) -> Result<RunningServer>
+    where
+        F: Fn(Request) -> R + Send + Sync + 'static,
+        R: Reply,
+    {
+        validate_token(self.token.as_ref())?;
+        let listener = TcpListener::bind(addr)?;
+        let local_addr = listener.local_addr()?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&shutdown);
+        let h: Handler = Arc::new(move |req| handler(req).into_reply());
 
-    /// Resolves the local IP from [`NetworkMode`] and binds a TCP listener on `port` (`0` = auto).
-    pub fn bind(self, port: u16) -> Result<BoundServer, Error> {
-        let mode = self.mode;
-        let ip = mode.resolve_bind_ip()?;
-        self.bind_exact(SocketAddr::new(ip, port), Some(mode))
-    }
-
-    /// Binds to an explicit `SocketAddr` without automatic [`NetworkMode`] IP filtering.
-    pub fn bind_addr(self, addr: SocketAddr) -> Result<BoundServer, Error> {
-        self.bind_exact(addr, None)
-    }
-
-    fn bind_exact(self, addr: SocketAddr, filter: Option<NetworkMode>) -> Result<BoundServer, Error> {
-        let listener = TcpListener::bind(addr).map_err(Error::Io)?;
-        let local_addr = listener.local_addr().map_err(Error::Io)?;
-        Ok(BoundServer {
-            listener,
-            local_addr,
-            filter,
-            server: Arc::new(self),
+        let join = thread::spawn(move || accept_loop(listener, self, h, stop_flag));
+        Ok(RunningServer {
+            addr: local_addr,
+            shutdown,
+            join: Some(join),
         })
     }
 
-    fn dispatch(&self, req: &Request) -> Response {
-        if req.method == "OPTIONS" {
-            return Response {
-                status: 204,
-                content_type: "text/plain".into(),
-                body: Vec::new(),
-            };
-        }
-        if let Some(expected) = &self.auth_token {
-            let expected_hdr = format!("Bearer {expected}");
-            if req.header("authorization") != Some(expected_hdr.as_str()) {
-                return Response::error(401, "unauthorized");
-            }
-        }
-        if let Some(h) = self.routes.get(&req.path) {
-            return h(req);
-        }
-        if let Some(fb) = &self.default_handler {
-            return fb(req);
-        }
-        Response::error(404, format!("route not found: {}", req.path))
-    }
-}
-
-/// Stateful server builder created via [`Server::with_state`].
-pub struct StateServer<S> {
-    inner: Server,
-    state: Arc<Mutex<S>>,
-}
-
-impl<S: Send + 'static> StateServer<S> {
-    /// Sets which network interface to bind and which peer IP ranges to accept.
-    pub fn mode(mut self, mode: NetworkMode) -> Self {
-        self.inner = self.inner.mode(mode);
-        self
-    }
-
-    /// Enforces permanent static `Authorization: Bearer <token>` authentication.
-    pub fn token(mut self, token: impl Into<String>) -> Self {
-        self.inner = self.inner.token(token);
-        self
-    }
-
-    /// Registers an exact-path handler receiving `(&Request, &mut S)`.
-    pub fn route<F, R>(mut self, path: &str, handler: F) -> Self
-    where
-        F: Fn(&Request, &mut S) -> R + Send + Sync + 'static,
-        R: IntoResponse,
-    {
-        let st = Arc::clone(&self.state);
-        self.inner = self.inner.route(path, move |req| {
-            let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
-            handler(req, &mut *guard)
-        });
-        self
-    }
-
-    /// Registers a catch-all handler receiving `(&Request, &mut S)`.
-    pub fn on_request<F, R>(mut self, handler: F) -> Self
-    where
-        F: Fn(&Request, &mut S) -> R + Send + Sync + 'static,
-        R: IntoResponse,
-    {
-        let st = Arc::clone(&self.state);
-        self.inner = self.inner.on_request(move |req| {
-            let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
-            handler(req, &mut *guard)
-        });
-        self
-    }
-
-    /// Binds to `port` and runs blocking on the current thread.
-    pub fn serve(self, port: u16) -> Result<(), Error> {
-        self.inner.serve(port)
-    }
-
-    /// Binds to `port` and spawns in the background.
-    pub fn start(self, port: u16) -> Result<RunningServer, Error> {
-        self.inner.start(port)
-    }
-
-    /// Resolves the local IP from [`NetworkMode`] and binds on `port`.
-    pub fn bind(self, port: u16) -> Result<BoundServer, Error> {
-        self.inner.bind(port)
-    }
-
-    /// Binds to an explicit `SocketAddr` without automatic IP-range filtering.
-    pub fn bind_addr(self, addr: SocketAddr) -> Result<BoundServer, Error> {
-        self.inner.bind_addr(addr)
-    }
-}
-
-/// A [`Server`] bound to a local TCP socket.
-pub struct BoundServer {
-    listener: TcpListener,
-    local_addr: SocketAddr,
-    filter: Option<NetworkMode>,
-    server: Arc<Server>,
-}
-
-impl BoundServer {
-    /// Returns the bound local `IP:port`.
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
-    }
-
-    /// Runs the accept loop blocking on the current thread.
-    pub fn run_blocking(self) -> Result<(), Error> {
-        let stop = Arc::new(AtomicBool::new(false));
-        accept_loop(self.listener, self.server, self.filter, stop)
-    }
-
-    /// Spawns the accept loop on a background thread.
-    pub fn spawn(self) -> RunningServer {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let addr = self.local_addr;
-        let filter = self.filter;
-        let srv = self.server;
-        let listener = self.listener;
-
-        let join = thread::spawn(move || {
-            let _ = accept_loop(listener, srv, filter, stop_flag);
-        });
-
-        RunningServer {
-            local_addr: addr,
-            stop,
-            join: Some(join),
+    fn resolve_bind_ip(&self) -> Result<IpAddr> {
+        match self.mode {
+            Mode::Tailscale => Ok(IpAddr::V4(tailscale_ip()?)),
+            Mode::Lan | Mode::Any => Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
         }
     }
 }
 
-/// Handle to a background server started via [`Server::start`] or [`BoundServer::spawn`].
+/// Handle to a background [`Server`] started with [`Server::spawn`].
+///
+/// Automatically stops the listener when dropped.
 pub struct RunningServer {
-    local_addr: SocketAddr,
-    stop: Arc<AtomicBool>,
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 impl RunningServer {
-    /// Returns the bound local `IP:port`.
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+    /// Returns the local `IP:port` the server is bound to.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
     }
 
-    /// Stops the background listener and waits for exit.
-    pub fn shutdown(&mut self) {
-        if !self.stop.swap(true, Ordering::SeqCst) {
-            let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(150));
+    /// Signals the background server to stop and waits for the accept thread to exit.
+    pub fn stop(&mut self) {
+        if !self.shutdown.swap(true, Ordering::SeqCst) {
+            let wake_ip = if self.addr.ip().is_unspecified() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                self.addr.ip()
+            };
+            let _ = TcpStream::connect_timeout(
+                &SocketAddr::new(wake_ip, self.addr.port()),
+                Duration::from_millis(100),
+            );
         }
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
         }
     }
 }
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        self.shutdown();
+        self.stop();
     }
 }
 
-fn normalize_path(path: &str) -> String {
-    if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{path}")
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 fn accept_loop(
     listener: TcpListener,
-    server: Arc<Server>,
-    filter: Option<NetworkMode>,
-    stop: Arc<AtomicBool>,
-) -> Result<(), Error> {
+    cfg: Server,
+    handler: Handler,
+    shutdown: Arc<AtomicBool>,
+) {
+    let secret = Arc::new(cfg.token);
+    let active = Arc::new(AtomicUsize::new(0));
+
     for incoming in listener.incoming() {
-        if stop.load(Ordering::SeqCst) {
+        if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(mut stream) = incoming else {
-            continue;
-        };
-        let Ok(peer) = stream.peer_addr() else {
-            continue;
-        };
-        if let Some(mode) = filter
-            && !mode.allows_peer(peer.ip())
-        {
-            let _ = write_http_response(&mut stream, &Response::error(403, "forbidden network peer"));
+        let Ok(mut stream) = incoming else { continue };
+        if active.load(Ordering::SeqCst) >= cfg.max_connections {
             continue;
         }
+        let Ok(peer) = stream.peer_addr() else { continue };
+        let Ok(local) = stream.local_addr() else { continue };
 
-        let srv = Arc::clone(&server);
+        active.fetch_add(1, Ordering::SeqCst);
+        let guard = ActiveGuard(Arc::clone(&active));
+        let mode = cfg.mode;
+        let timeout = cfg.timeout;
+        let max_payload = cfg.max_payload;
+        let secret = Arc::clone(&secret);
+        let handler = Arc::clone(&handler);
+
         thread::spawn(move || {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+            let _guard = guard;
             let _ = stream.set_nodelay(true);
-            if let Ok(req) = read_http_request(&mut stream, peer) {
-                let resp = srv.dispatch(&req);
-                let _ = write_http_response(&mut stream, &resp);
+
+            if !mode.allows_socket(peer.ip(), local.ip()) {
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                server_reject_early(&mut stream, STATUS_FORBIDDEN);
+                return;
             }
+
+            server_handle(&mut stream, secret.as_ref().as_ref(), timeout, max_payload, |plain| {
+                handler(Request {
+                    peer,
+                    data: Data(plain),
+                })
+            });
         });
     }
-    Ok(())
 }
