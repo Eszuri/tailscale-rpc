@@ -1,231 +1,257 @@
 # tailscale-rpc
 
-Zero-dependency (`100% std`) Rust library for request/response communication over **Tailscale**, **local Wi-Fi/LAN**, or **both**.
+Zero-dependency (`100% std`) Rust library for request/response communication between devices over **Tailscale**, **local Wi-Fi/LAN**, or **both**.
 
 ## Contents
 
-- [Installation](#installation)
-- [Permanent Auth Setup](#permanent-auth-setup)
-- [Quick Start](#quick-start)
+- [Quick Start (Step-by-Step)](#quick-start-step-by-step)
+- [Usage Examples](#usage-examples)
+  - [1. Raw Bytes Without Routes](#1-raw-bytes-without-routes)
+  - [2. Token Authentication](#2-token-authentication)
+  - [3. Client Request Methods](#3-client-request-methods)
+  - [4. Detect IP & Discover Tailscale Peers](#4-detect-ip--discover-tailscale-peers)
+  - [5. Run Server in Background Thread](#5-run-server-in-background-thread)
+  - [6. Shared State Across Requests](#6-shared-state-across-requests)
+  - [7. Two-Way Communication (Peer-to-Peer)](#7-two-way-communication-peer-to-peer)
+  - [8. Wi-Fi to Tailscale Auto-Failover](#8-wi-fi-to-tailscale-auto-failover)
+  - [9. Non-Rust Clients (JS, Kotlin, curl)](#9-non-rust-clients-js-kotlin-curl)
 - [Network Modes](#network-modes)
-- [Discovery](#discovery)
-- [Server](#server)
-- [Client](#client)
-- [Bidirectional Peer-to-Peer](#bidirectional-peer-to-peer)
-- [LAN-to-Tailscale Failover](#lan-to-tailscale-failover)
-- [Non-Rust Clients](#non-rust-clients)
+- [Permanent Auth Setup](#permanent-auth-setup)
 - [API Reference](#api-reference)
 - [Protocol & Limits](#protocol--limits)
 - [License](#license)
 
 ---
 
-## Installation
+## Quick Start (Step-by-Step)
+
+### Step 1: Prepare Network
+
+Choose how your two devices (**Device A** and **Device B**) are connected:
+- **Different Networks (Internet / 4G / Different Wi-Fi)**: Install and sign into [Tailscale](https://tailscale.com/download) on both devices.
+- **Same Wi-Fi / LAN**: No Tailscale needed (use `NetworkMode::Lan` in Step 3).
+
+### Step 2: Add Dependency
+
+Add `tailscale-rpc` to `Cargo.toml`:
 
 ```toml
 [dependencies]
-tailscale-rpc = { git = "https://github.com/YOUR_USERNAME/tailscale-rpc.git" }
+tailscale-rpc = { git = "https://github.com/Eszuri/tailscale-rpc.git" }
 ```
 
-Local path:
+### Step 3: Run `Server` on Device A
 
-```toml
-[dependencies]
-tailscale-rpc = { path = "../tailscale-rpc" }
-```
-
----
-
-## Permanent Auth Setup
-
-1. **Tailscale Node Auth (default expires in 180 days)**:
-   - **Admin Console**: Open `https://login.tailscale.com/admin/machines` → click **`⋯`** on each device → **Disable key expiry** (`Expiry disabled`).
-   - **ACL Tag (automatic)**: Register or tag devices with `tag:...` (`tailscale up --advertise-tags=tag:rpc-node`); tagged nodes never expire.
-   - **Cross-Account**: Use **Share...** on a machine in the Admin Console to connect devices across different Tailscale accounts.
-2. **Application Auth (`.auth_token`)**:
-   - Static `Bearer` token checked by `Server` and sent by `Client`. Never expires.
-
----
-
-## Quick Start
-
-### Raw Payload (No Routes)
-
-```rust
-use tailscale_rpc::{Client, Error, NetworkMode, Response, Server};
-
-fn main() -> Result<(), Error> {
-    let server = Server::new()
-        .mode(NetworkMode::Tailscale)
-        .on_request(|req| Response::bytes(req.body.clone()))
-        .bind(9400)?
-        .spawn();
-
-    let client = Client::new(server.local_addr());
-    let res = client.request(b"ping")?;
-    println!("[{}] {}", res.status, res.as_str().unwrap_or(""));
-    Ok(())
-}
-```
-
-### Multi-Route
+Create the receiver on **Device A**. It automatically detects Device A's Tailscale IP (`100.x.y.z`) and listens on port `9400`:
 
 ```rust
 use tailscale_rpc::{Error, NetworkMode, Response, Server};
 
 fn main() -> Result<(), Error> {
-    Server::new()
-        .mode(NetworkMode::Any)
-        .auth_token("secret-token")
+    let server = Server::new()
+        .mode(NetworkMode::Tailscale) // Or NetworkMode::Lan / NetworkMode::Any
         .route("/ping", |_req| Response::text("pong"))
-        .route("/echo", |req| {
-            let body = req.as_str().unwrap_or("{}");
-            Response::json(format!(r#"{{"data":{body}}}"#))
+        .route("/hello", |req| {
+            let name = req.as_str().unwrap_or("guest");
+            Response::json(format!(r#"{{"reply":"Hello, {name}!"}}"#))
         })
-        .bind(9400)?
-        .run_blocking()
-}
-```
-
----
-
-## Network Modes
-
-| Variant | Bind IP | Allowed Peer IPs |
-| :--- | :--- | :--- |
-| `NetworkMode::Tailscale` *(default)* | Local Tailscale IPv4 (`100.x.y.z`) | `100.64.0.0/10`, `fd7a:115c:a1e0::/48` |
-| `NetworkMode::Lan` | Local private IPv4 | Private RFC1918, ULA, link-local, loopback |
-| `NetworkMode::Any` | `0.0.0.0` | Tailscale + Private LAN + Loopback |
-
----
-
-## Discovery
-
-```rust
-use tailscale_rpc::{is_lan_ip, is_tailscale_ip, lan_ip, tailscale_ip, tailscale_peers};
-
-if let Ok(ip) = tailscale_ip() {
-    assert!(is_tailscale_ip(ip.into()));
-    println!("Tailscale IP: {ip}");
-}
-
-if let Ok(ip) = lan_ip() {
-    assert!(is_lan_ip(ip.into()));
-    println!("LAN IP: {ip}");
-}
-
-if let Ok(peers) = tailscale_peers() {
-    for p in peers {
-        println!("{} | {} | {} | online={}", p.hostname, p.ip, p.os, p.online);
-    }
-}
-```
-
-- `tailscale_ip()` uses `tailscale ip -4` when available and falls back to a zero-packet UDP route lookup (`100.100.100.100:80`) on platforms without the CLI (e.g. Android).
-- `tailscale_peers()` reads `tailscale status --json` via the desktop CLI.
-
----
-
-## Server
-
-### Shared State & Custom Status
-
-```rust
-use std::sync::{Arc, Mutex};
-use tailscale_rpc::{Error, NetworkMode, Response, Server};
-
-fn main() -> Result<(), Error> {
-    let counter = Arc::new(Mutex::new(0u64));
-    let c = Arc::clone(&counter);
-
-    let server = Server::new()
-        .mode(NetworkMode::Tailscale)
-        .auth_token("secret-token")
-        .route("/inc", move |_req| {
-            let mut n = c.lock().unwrap();
-            *n += 1;
-            Response::json(format!(r#"{{"count":{n}}}"#)).with_status(200)
-        })
-        .on_request(|req| Response::error(404, format!("unknown: {}", req.path)))
         .bind(9400)?;
 
+    println!("Listening on {}", server.local_addr());
     server.run_blocking()
 }
 ```
 
-### Background Thread & Shutdown
-
-```rust
-let mut running = Server::new()
-    .route("/ping", |_req| Response::text("pong"))
-    .bind(0)?
-    .spawn();
-
-let addr = running.local_addr();
-running.shutdown(); // Also stops automatically on Drop
+Output on **Device A**:
+```text
+Listening on 100.101.102.103:9400
 ```
 
----
+### Step 4: Send `Request` from Device B
 
-## Client
+On **Device B**, connect to the address printed on Device A (`100.101.102.103:9400`), send a request, and read the response:
 
 ```rust
-use std::time::Duration;
 use tailscale_rpc::{Client, Error};
 
 fn main() -> Result<(), Error> {
-    let client = Client::connect_addr("100.101.102.103:9400")?
-        .timeout(Duration::from_secs(5))
-        .auth_token("secret-token");
+    let client = Client::connect_addr("100.101.102.103:9400")?;
 
     let r1 = client.get("/ping")?;
-    let r2 = client.post_text("/note?id=1", "hello")?;
-    let r3 = client.post_json("/echo", r#"{"ok":true}"#)?;
-    let r4 = client.post_bytes("/bin", &[1, 2, 3, 4])?;
-    let r5 = client.request(b"raw")?;
-    let r6 = client.send("PUT", "/item", "application/json", br#"{"v":2}"#)?;
+    println!("[{}] {}", r1.status, r1.as_str().unwrap_or(""));
 
-    println!("{} {} {} {} {} {}", r1.status, r2.status, r3.status, r4.status, r5.status, r6.status);
+    let r2 = client.post_text("/hello", "Device B")?;
+    println!("[{}] {}", r2.status, r2.as_str().unwrap_or(""));
+
     Ok(())
 }
 ```
 
+Output on **Device B**:
+```text
+[200] pong
+[200] {"reply":"Hello, Device B!"}
+```
+
 ---
 
-## Bidirectional Peer-to-Peer
+## Usage Examples
 
-Run a background `Server` on both peers so either side can initiate requests at any time:
+### 1. Raw Bytes Without Routes
+
+Skip URL paths when sending custom binary frames or raw byte buffers:
+
+```rust
+// Device A (Server)
+let server = Server::new()
+    .mode(NetworkMode::Tailscale)
+    .on_request(|req| Response::bytes(req.body.clone()))
+    .bind(9400)?;
+server.run_blocking()?;
+```
+
+```rust
+// Device B (Client)
+let client = Client::connect_addr("100.101.102.103:9400")?;
+let res = client.request([0x01, 0x02, 0x03])?;
+println!("Received: {:?}", res.body);
+```
+
+### 2. Token Authentication
+
+Require a static `Bearer` token so only your application can access the server:
+
+```rust
+// Server
+let server = Server::new()
+    .auth_token("my-app-secret")
+    .route("/secure", |_req| Response::text("authorized"))
+    .bind(9400)?;
+```
+
+```rust
+// Client
+let client = Client::connect_addr("100.101.102.103:9400")?
+    .auth_token("my-app-secret");
+let res = client.get("/secure")?; // Without token -> status 401
+```
+
+### 3. Client Request Methods
+
+```rust
+use std::time::Duration;
+use tailscale_rpc::Client;
+
+let client = Client::connect_addr("100.101.102.103:9400")?
+    .timeout(Duration::from_secs(5));
+
+let a = client.get("/items?limit=10")?;
+let b = client.post_json("/items", r#"{"name":"book"}"#)?;
+let c = client.post_text("/note", "plain text")?;
+let d = client.post_bytes("/upload", &[10, 20, 30])?;
+let e = client.send("DELETE", "/items/1", "text/plain", b"")?;
+```
+
+### 4. Detect IP & Discover Tailscale Peers
+
+Find this device's IP or locate online peers automatically without hardcoding IPs:
+
+```rust
+use tailscale_rpc::{Client, lan_ip, tailscale_ip, tailscale_peers};
+
+if let Ok(ip) = tailscale_ip() {
+    println!("My Tailscale IP: {ip}");
+}
+if let Ok(ip) = lan_ip() {
+    println!("My Wi-Fi/LAN IP: {ip}");
+}
+
+if let Ok(peers) = tailscale_peers() {
+    for p in peers.into_iter().filter(|p| p.online) {
+        println!("Online peer: {} -> {} ({})", p.hostname, p.ip, p.os);
+        let client = Client::from_ip(p.ip, 9400);
+        let _ = client.get("/ping");
+    }
+}
+```
+
+### 5. Run Server in Background Thread
+
+Use `.spawn()` when your app also runs a UI, CLI loop, or other tasks on the main thread:
+
+```rust
+let mut bg_server = Server::new()
+    .route("/ping", |_req| Response::text("pong"))
+    .bind(0)? // 0 = auto-assign free port
+    .spawn();
+
+println!("Running in background at {}", bg_server.local_addr());
+
+// ... do other work ...
+
+bg_server.shutdown(); // Also called automatically when dropped
+```
+
+### 6. Shared State Across Requests
+
+Share state safely across concurrent request handlers with `Arc<Mutex<T>>`:
+
+```rust
+use std::sync::{Arc, Mutex};
+use tailscale_rpc::{Response, Server};
+
+let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+let logs_push = Arc::clone(&logs);
+let logs_read = Arc::clone(&logs);
+
+let server = Server::new()
+    .route("/add", move |req| {
+        let entry = req.as_str().unwrap_or("").to_string();
+        logs_push.lock().unwrap().push(entry);
+        Response::json(r#"{"saved":true}"#)
+    })
+    .route("/all", move |_req| {
+        let items = logs_read.lock().unwrap().join("\n");
+        Response::text(items)
+    })
+    .bind(9400)?;
+```
+
+### 7. Two-Way Communication (Peer-to-Peer)
+
+Because both devices have their own IP, running `.spawn()` on both sides lets **Device A call Device B** and **Device B call Device A**:
 
 ```rust
 use tailscale_rpc::{Client, Error, NetworkMode, Response, Server};
 
-fn start_peer(listen_port: u16, remote_peer: &str) -> Result<(), Error> {
-    let _srv = Server::new()
+fn run_node(my_port: u16, peer_addr: &str) -> Result<(), Error> {
+    let _inbox = Server::new()
         .mode(NetworkMode::Tailscale)
-        .route("/msg", |req| Response::text(req.as_str().unwrap_or("")))
-        .bind(listen_port)?
+        .route("/event", |req| {
+            println!("From {}: {}", req.remote_addr, req.as_str().unwrap_or(""));
+            Response::text("ack")
+        })
+        .bind(my_port)?
         .spawn();
 
-    let client = Client::connect_addr(remote_peer)?;
-    let reply = client.post_text("/msg", "hello")?;
-    println!("{}", reply.as_str().unwrap_or(""));
+    let outbox = Client::connect_addr(peer_addr)?;
+    let reply = outbox.post_text("/event", "ready")?;
+    println!("Peer replied: {}", reply.as_str().unwrap_or(""));
     Ok(())
 }
 ```
 
----
+### 8. Wi-Fi to Tailscale Auto-Failover
 
-## LAN-to-Tailscale Failover
-
-Bind the server with `NetworkMode::Any`, probe LAN first on the client, and fall back to Tailscale:
+Bind the server to `NetworkMode::Any` (accepts both Wi-Fi and Tailscale). On the client, try fast local Wi-Fi first and fall back to Tailscale when away:
 
 ```rust
 use std::time::Duration;
 use tailscale_rpc::{Client, Error, Response};
 
-fn call_prefer_lan(lan_addr: &str, ts_addr: &str, path: &str) -> Result<Response, Error> {
-    if let Ok(c) = Client::connect_addr(lan_addr) {
-        if let Ok(res) = c.timeout(Duration::from_millis(400)).get(path) {
+fn call_with_failover(lan_addr: &str, ts_addr: &str, path: &str) -> Result<Response, Error> {
+    if let Ok(lan) = Client::connect_addr(lan_addr) {
+        if let Ok(res) = lan.timeout(Duration::from_millis(400)).get(path) {
             return Ok(res);
         }
     }
@@ -235,40 +261,56 @@ fn call_prefer_lan(lan_addr: &str, ts_addr: &str, path: &str) -> Result<Response
 }
 ```
 
----
+### 9. Non-Rust Clients (JS, Kotlin, curl)
 
-## Non-Rust Clients
+`Server` uses standard HTTP/1.1 with CORS enabled, so non-Rust apps can call it directly.
 
-Wire framing is standard HTTP/1.1 with CORS enabled (`Access-Control-Allow-Origin: *`).
-
-### JavaScript / WebView
+**JavaScript / WebView / React Native:**
 ```javascript
-const res = await fetch("http://100.101.102.103:9400/echo", {
+const res = await fetch("http://100.101.102.103:9400/hello", {
   method: "POST",
-  headers: {
-    "Authorization": "Bearer secret-token",
-    "Content-Type": "application/json"
-  },
-  body: JSON.stringify({ ok: true })
+  headers: { "Authorization": "Bearer my-app-secret" },
+  body: "Android"
 });
-const data = await res.json();
+console.log(await res.json());
 ```
 
-### Kotlin (Android)
+**Kotlin (Android):**
 ```kotlin
 val conn = (java.net.URL("http://100.101.102.103:9400/ping").openConnection() as java.net.HttpURLConnection).apply {
     requestMethod = "GET"
-    setRequestProperty("Authorization", "Bearer secret-token")
+    setRequestProperty("Authorization", "Bearer my-app-secret")
     connectTimeout = 5000
     readTimeout = 5000
 }
-val reply = conn.inputStream.bufferedReader().use { it.readText() }
+val text = conn.inputStream.bufferedReader().use { it.readText() }
 ```
 
-### curl
+**curl:**
 ```bash
-curl -H "Authorization: Bearer secret-token" http://100.101.102.103:9400/ping
+curl -H "Authorization: Bearer my-app-secret" http://100.101.102.103:9400/ping
 ```
+
+---
+
+## Network Modes
+
+| Mode | Bind IP | Allowed Peer IPs |
+| :--- | :--- | :--- |
+| `NetworkMode::Tailscale` *(default)* | Local Tailscale IPv4 (`100.x.y.z`) | `100.64.0.0/10`, `fd7a:115c:a1e0::/48` |
+| `NetworkMode::Lan` | Local private IPv4 | Private RFC1918, ULA, link-local, loopback |
+| `NetworkMode::Any` | `0.0.0.0` | Tailscale + Private LAN + Loopback |
+
+---
+
+## Permanent Auth Setup
+
+- **App Token (`.auth_token`)**: Static and permanent—never expires.
+- **Tailscale Login (expires every 180 days by default)**: To make Tailscale login permanent:
+  1. Open `https://login.tailscale.com/admin/machines`.
+  2. Click **`⋯`** next to each device → select **Disable key expiry**.
+  3. Confirm the badge shows **`Expiry disabled`**.
+  *(Alternatively, devices registered with `--advertise-tags=tag:...` automatically have key expiry disabled permanently. To connect devices from two different Tailscale accounts, click `⋯` → **Share...**).*
 
 ---
 
@@ -284,7 +326,7 @@ curl -H "Authorization: Bearer secret-token" http://100.101.102.103:9400/ping
 
 | Item | Signature | Description |
 | :--- | :--- | :--- |
-| `tailscale_ip` | `fn() -> Result<Ipv4Addr, Error>` | Active local `100.64.0.0/10` IPv4 |
+| `tailscale_ip` | `fn() -> Result<Ipv4Addr, Error>` | Active local `100.64.0.0/10` IPv4 (CLI + UDP `100.100.100.100:80` fallback) |
 | `lan_ip` | `fn() -> Result<Ipv4Addr, Error>` | Active local private RFC1918 IPv4 |
 | `tailscale_peers` | `fn() -> Result<Vec<Peer>, Error>` | Peers from `tailscale status --json` |
 | `is_tailscale_v4` | `fn(Ipv4Addr) -> bool` | Checks `100.64.0.0/10` |
@@ -313,11 +355,11 @@ curl -H "Authorization: Bearer secret-token" http://100.101.102.103:9400/ping
 | `RunningServer::shutdown` | `fn(&mut self)` | Stops listener and joins background thread |
 
 **Server Dispatch Order**:
-1. Peer IP check (if bound via `.bind(...)`) → `403 Forbidden` on mismatch
+1. Peer IP check (when bound via `.bind(...)`) → `403 Forbidden`
 2. `OPTIONS` preflight → `204 No Content`
-3. `.auth_token(...)` check (if set) → `401 Unauthorized` on mismatch
+3. `.auth_token(...)` check (when set) → `401 Unauthorized`
 4. Exact `.route(path, ...)` match
-5. `.on_request(...)` fallback (if set)
+5. `.on_request(...)` fallback (when set)
 6. `404 Not Found`
 
 ### Client (`tailscale_rpc::client`)
